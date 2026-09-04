@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Save to Google Docs",
+  "version": "1.0",
+  "description": "Right-click highlighted text to save it to a new Google Doc, using the text as both title and contents.",
+  "permissions": ["contextMenus", "scripting", "activeTab"],
+  "host_permissions": ["https://docs.google.com/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

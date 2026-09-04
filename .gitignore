@@ -1,0 +1,3 @@
+# Private key used to sign the CRX — never commit
+*.pem
+__pycache__/
