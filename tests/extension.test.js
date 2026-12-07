@@ -1,0 +1,810 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import vm from "node:vm";
+
+const ROOT = join(import.meta.dir, "..");
+const CHROME_SRC = readFileSync(join(ROOT, "chrome", "background.js"), "utf8");
+const FIREFOX_SRC = readFileSync(join(ROOT, "firefox", "background.js"), "utf8");
+
+function makeEvent() {
+  const listeners = new Set();
+  return {
+    addListener(fn) {
+      listeners.add(fn);
+    },
+    removeListener(fn) {
+      listeners.delete(fn);
+    },
+    hasListener(fn) {
+      return listeners.has(fn);
+    },
+    get count() {
+      return listeners.size;
+    },
+    emit(...args) {
+      const results = [];
+      for (const fn of [...listeners]) {
+        results.push(fn(...args));
+      }
+      return results;
+    },
+  };
+}
+
+function createTrackedTimers() {
+  const active = new Set();
+  return {
+    setTimeout(fn, ms) {
+      const id = globalThis.setTimeout(() => {
+        active.delete(id);
+        fn();
+      }, ms);
+      active.add(id);
+      return id;
+    },
+    clearTimeout(id) {
+      active.delete(id);
+      globalThis.clearTimeout(id);
+    },
+    get activeCount() {
+      return active.size;
+    },
+    clearAll() {
+      for (const id of active) globalThis.clearTimeout(id);
+      active.clear();
+    },
+  };
+}
+
+function createChromeEnv(overrides = {}) {
+  const sessionStore = overrides.sessionStore || new Map();
+  let storageGetCalls = 0;
+  let storageSetCalls = 0;
+  let storageRemoveCalls = 0;
+  let nextTabId = 100;
+
+  const createdTabs = [];
+  const executeScriptCalls = [];
+  const menuItems = new Map();
+  const timers = createTrackedTimers();
+
+  const onInstalled = makeEvent();
+  const onStartup = makeEvent();
+  const onClicked = makeEvent();
+  const onUpdated = makeEvent();
+  const onRemoved = makeEvent();
+
+  const chrome = {
+    runtime: {
+      lastError: null,
+      onInstalled,
+      onStartup,
+    },
+    contextMenus: {
+      removeAll(cb) {
+        menuItems.clear();
+        if (cb) cb();
+      },
+      create(props, cb) {
+        menuItems.set(props.id, props);
+        if (cb) cb();
+      },
+      onClicked,
+    },
+    storage: {
+      session: {
+        async get(key) {
+          storageGetCalls++;
+          if (typeof key === "string") {
+            return sessionStore.has(key) ? { [key]: sessionStore.get(key) } : {};
+          }
+          return Object.fromEntries(sessionStore.entries());
+        },
+        async set(obj) {
+          storageSetCalls++;
+          for (const [k, v] of Object.entries(obj)) {
+            sessionStore.set(k, v);
+          }
+        },
+        async remove(key) {
+          storageRemoveCalls++;
+          sessionStore.delete(key);
+        },
+      },
+    },
+    scripting: {
+      executeScript(spec) {
+        executeScriptCalls.push(spec);
+        if (overrides.executeScript) {
+          return overrides.executeScript(spec);
+        }
+        return Promise.resolve([{ result: "" }]);
+      },
+    },
+    tabs: {
+      async create(props) {
+        const tab = {
+          id: nextTabId++,
+          url: props.url,
+          status: "loading",
+          ...(overrides.createdTabProps || {}),
+        };
+        createdTabs.push(tab);
+        return tab;
+      },
+      onUpdated,
+      onRemoved,
+    },
+  };
+
+  const sandbox = {
+    chrome,
+    console,
+    Date,
+    Map,
+    Set,
+    Promise,
+    Error,
+    RegExp,
+    encodeURIComponent,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(CHROME_SRC, sandbox, { filename: "chrome/background.js" });
+
+  return {
+    chrome,
+    sandbox,
+    timers,
+    sessionStore,
+    createdTabs,
+    executeScriptCalls,
+    menuItems,
+    events: { onInstalled, onStartup, onClicked, onUpdated, onRemoved },
+    pendingCount() {
+      return vm.runInContext("pendingTabs.size", sandbox);
+    },
+    get storageStats() {
+      return {
+        get: storageGetCalls,
+        set: storageSetCalls,
+        remove: storageRemoveCalls,
+      };
+    },
+  };
+}
+
+function createFirefoxEnv(overrides = {}) {
+  let nextTabId = 200;
+  const createdTabs = [];
+  const executeScriptCalls = [];
+  const menuItems = new Map();
+  const timers = createTrackedTimers();
+
+  const onClicked = makeEvent();
+  const onUpdated = makeEvent();
+  const onRemoved = makeEvent();
+
+  const browser = {
+    runtime: {
+      lastError: null,
+    },
+    contextMenus: {
+      async removeAll() {
+        menuItems.clear();
+      },
+      create(props, cb) {
+        menuItems.set(props.id, props);
+        if (cb) cb();
+      },
+      onClicked,
+    },
+    tabs: {
+      executeScript(tabId, opts) {
+        executeScriptCalls.push({ tabId, opts });
+        if (overrides.executeScript) {
+          return overrides.executeScript(tabId, opts);
+        }
+        return Promise.resolve([""]);
+      },
+      async create(props) {
+        const tab = {
+          id: nextTabId++,
+          url: props.url,
+          status: "loading",
+        };
+        createdTabs.push(tab);
+        return tab;
+      },
+      onUpdated,
+      onRemoved,
+    },
+  };
+
+  const sandbox = {
+    browser,
+    console,
+    Date,
+    Map,
+    Set,
+    Promise,
+    Error,
+    RegExp,
+    JSON,
+    encodeURIComponent,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(FIREFOX_SRC, sandbox, { filename: "firefox/background.js" });
+
+  return {
+    browser,
+    sandbox,
+    timers,
+    createdTabs,
+    executeScriptCalls,
+    menuItems,
+    events: { onClicked, onUpdated, onRemoved },
+    pendingCount() {
+      return vm.runInContext("pendingTabs.size", sandbox);
+    },
+  };
+}
+
+function createMockDocsWindow() {
+  const listeners = new Map();
+  let iframe = null;
+  const dispatchedEvents = [];
+  let focusCalls = 0;
+
+  class MockDataTransfer {
+    constructor() {
+      this.data = new Map();
+    }
+    setData(type, value) {
+      this.data.set(type, value);
+    }
+    getData(type) {
+      return this.data.get(type) || "";
+    }
+  }
+
+  class MockClipboardEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.clipboardData = init.clipboardData;
+      this.bubbles = Boolean(init.bubbles);
+      this.cancelable = Boolean(init.cancelable);
+    }
+  }
+
+  const win = {
+    DataTransfer: MockDataTransfer,
+    ClipboardEvent: MockClipboardEvent,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      if (listeners.has(type)) listeners.get(type).delete(fn);
+    },
+    dispatchWindowEvent(type) {
+      for (const fn of [...(listeners.get(type) || [])]) {
+        fn();
+      }
+    },
+    listenerCount(type) {
+      return listeners.has(type) ? listeners.get(type).size : 0;
+    },
+  };
+
+  const doc = {
+    querySelector(sel) {
+      if (sel === "iframe.docs-texteventtarget-iframe") return iframe;
+      return null;
+    },
+  };
+
+  function mountIframe({ readyState = "complete", hasEditable = true, hasBody = true } = {}) {
+    const editableNode = hasEditable
+      ? {
+          focus() {
+            focusCalls++;
+          },
+          dispatchEvent(ev) {
+            dispatchedEvents.push({ target: "editable", ev });
+            return true;
+          },
+        }
+      : null;
+
+    const bodyNode = hasBody
+      ? {
+          focus() {
+            focusCalls++;
+          },
+          dispatchEvent(ev) {
+            dispatchedEvents.push({ target: "body", ev });
+            return true;
+          },
+        }
+      : null;
+
+    iframe = {
+      contentWindow: {
+        DataTransfer: MockDataTransfer,
+        ClipboardEvent: MockClipboardEvent,
+      },
+      contentDocument: {
+        readyState,
+        body: bodyNode,
+        activeElement: null,
+        querySelector(sel) {
+          if (sel.includes("contenteditable") && editableNode) return editableNode;
+          return null;
+        },
+      },
+    };
+  }
+
+  return {
+    win,
+    doc,
+    MockDataTransfer,
+    MockClipboardEvent,
+    mountIframe,
+    dispatchedEvents,
+    get focusCalls() {
+      return focusCalls;
+    },
+  };
+}
+
+describe("Chrome MV3 extension", () => {
+  test("never uses allFrames: true and targets only info.frameId with injectImmediately: true", async () => {
+    const env = createChromeEnv({
+      executeScript(spec) {
+        if (spec.func.name === "getSelectedText") {
+          return Promise.resolve([{ result: "Line 1\nLine 2" }]);
+        }
+        return Promise.resolve([]);
+      },
+    });
+
+    await Promise.all(
+      env.events.onClicked.emit(
+        {
+          menuItemId: "save-to-google-docs",
+          selectionText: "Line 1 Line 2",
+          frameId: 7,
+          pageUrl:
+            "https://www.mindbodygreen.com/articles/collagen-improves-bone-and-inflammation-markers-in-female-runners-you-including-it-in",
+        },
+        { id: 42 }
+      )
+    );
+
+    expect(env.executeScriptCalls.length).toBe(1);
+    const call = env.executeScriptCalls[0];
+    expect(call.target.allFrames).toBeUndefined();
+    expect(call.target.frameIds).toEqual([7]);
+    expect(call.injectImmediately).toBe(true);
+    expect(env.createdTabs.length).toBe(1);
+    expect(env.createdTabs[0].url).toBe(
+      "https://docs.google.com/document/create?title=" +
+        encodeURIComponent("Line 1 Line 2")
+    );
+
+    // Simulate redirect to Google Docs editor and load completion
+    const docTabId = env.createdTabs[0].id;
+    env.events.onUpdated.emit(
+      docTabId,
+      { status: "complete" },
+      { id: docTabId, url: "https://docs.google.com/document/d/abc123/edit" }
+    );
+    await Bun.sleep(10);
+
+    expect(env.executeScriptCalls.length).toBe(2);
+    expect(env.executeScriptCalls[1].world).toBe("MAIN");
+    expect(env.executeScriptCalls[1].injectImmediately).toBe(true);
+    expect(env.executeScriptCalls[1].args).toEqual(["Line 1\nLine 2"]);
+    expect(env.pendingCount()).toBe(0);
+    expect(env.timers.activeCount).toBe(0);
+  });
+
+  test("never hangs when executeScript stalls (mindbodygreen-style stuck iframe/renderer)", async () => {
+    const env = createChromeEnv({
+      executeScript() {
+        return new Promise(() => {});
+      },
+    });
+
+    const t0 = performance.now();
+    await Promise.all(
+      env.events.onClicked.emit(
+        {
+          menuItemId: "save-to-google-docs",
+          selectionText: "Collagen improves bone markers",
+          frameId: 0,
+          pageUrl:
+            "https://www.mindbodygreen.com/articles/collagen-improves-bone-and-inflammation-markers-in-female-runners-you-including-it-in",
+        },
+        { id: 99 }
+      )
+    );
+    const elapsed = performance.now() - t0;
+
+    expect(elapsed).toBeLessThan(1000);
+    expect(env.createdTabs.length).toBe(1);
+    expect(env.createdTabs[0].url).toContain(
+      encodeURIComponent("Collagen improves bone markers")
+    );
+    env.timers.clearAll();
+  });
+
+  test("ignores /document/create and auth pages, waits for real editor URL (incl. multi-account & Workspace)", async () => {
+    const env = createChromeEnv({
+      executeScript(spec) {
+        if (spec.func.name === "getSelectedText") {
+          return Promise.resolve([{ result: "Saved body text" }]);
+        }
+        return Promise.resolve([]);
+      },
+    });
+
+    await Promise.all(
+      env.events.onClicked.emit(
+        { menuItemId: "save-to-google-docs", selectionText: "Saved body text" },
+        { id: 1 }
+      )
+    );
+
+    const docTabId = env.createdTabs[0].id;
+
+    // 1. /document/create complete -> must NOT inject
+    env.events.onUpdated.emit(
+      docTabId,
+      { status: "complete" },
+      { id: docTabId, url: "https://docs.google.com/document/create?title=Saved" }
+    );
+    // 2. accounts.google.com complete (url undefined without host_permissions) -> must NOT inject
+    env.events.onUpdated.emit(docTabId, { status: "complete" }, { id: docTabId });
+    await Bun.sleep(10);
+    expect(env.executeScriptCalls.length).toBe(1);
+
+    // 3. Multi-account editor URL -> MUST inject exactly once
+    env.events.onUpdated.emit(
+      docTabId,
+      { status: "complete" },
+      { id: docTabId, url: "https://docs.google.com/document/u/1/d/xyz789/edit" }
+    );
+    // Duplicate complete event -> must NOT double-inject
+    env.events.onUpdated.emit(
+      docTabId,
+      { status: "complete" },
+      { id: docTabId, url: "https://docs.google.com/document/u/1/d/xyz789/edit" }
+    );
+    await Bun.sleep(10);
+    expect(env.executeScriptCalls.length).toBe(2);
+    expect(env.executeScriptCalls[1].args).toEqual(["Saved body text"]);
+    expect(env.timers.activeCount).toBe(0);
+
+    // Verify legacy Workspace URL matches too
+    expect(
+      env.sandbox.isGoogleDocEditorUrl(
+        "https://docs.google.com/a/example.com/document/d/docId/edit"
+      )
+    ).toBe(true);
+  });
+
+  test("survives MV3 service worker restart via chrome.storage.session", async () => {
+    const sharedSession = new Map();
+    const env1 = createChromeEnv({
+      sessionStore: sharedSession,
+      executeScript(spec) {
+        if (spec.func.name === "getSelectedText") {
+          return Promise.resolve([{ result: "Persisted across SW restart" }]);
+        }
+        return Promise.resolve([]);
+      },
+    });
+
+    await Promise.all(
+      env1.events.onClicked.emit(
+        { menuItemId: "save-to-google-docs", selectionText: "Persisted across SW restart" },
+        { id: 5 }
+      )
+    );
+    const docTabId = env1.createdTabs[0].id;
+    expect(sharedSession.size).toBe(1);
+    env1.timers.clearAll();
+
+    // Spin up a fresh service worker instance sharing only chrome.storage.session
+    const env2 = createChromeEnv({ sessionStore: sharedSession });
+    env2.events.onUpdated.emit(
+      docTabId,
+      { status: "complete" },
+      { id: docTabId, url: "https://docs.google.com/document/d/doc999/edit" }
+    );
+    await Bun.sleep(15);
+
+    expect(env2.executeScriptCalls.length).toBe(1);
+    expect(env2.executeScriptCalls[0].args).toEqual(["Persisted across SW restart"]);
+    expect(sharedSession.size).toBe(0);
+    expect(env2.timers.activeCount).toBe(0);
+  });
+
+  test("has zero listener, timer, or memory leaks when tabs are closed before loading", async () => {
+    const env = createChromeEnv({
+      executeScript: () => Promise.resolve([{ result: "text" }]),
+    });
+
+    expect(env.events.onUpdated.count).toBe(1);
+    expect(env.events.onRemoved.count).toBe(1);
+
+    for (let i = 0; i < 50; i++) {
+      await Promise.all(
+        env.events.onClicked.emit(
+          { menuItemId: "save-to-google-docs", selectionText: "text " + i },
+          { id: 1 }
+        )
+      );
+      const created = env.createdTabs[env.createdTabs.length - 1];
+      env.events.onRemoved.emit(created.id);
+    }
+
+    expect(env.events.onUpdated.count).toBe(1);
+    expect(env.events.onRemoved.count).toBe(1);
+    expect(env.pendingCount()).toBe(0);
+    expect(env.sessionStore.size).toBe(0);
+    expect(env.timers.activeCount).toBe(0);
+  });
+
+  test("handles emoji surrogate pairs at 250-char boundary without URIError", async () => {
+    const env = createChromeEnv({
+      executeScript: () => Promise.resolve([{ result: "" }]),
+    });
+
+    const text = "a".repeat(249) + "😀" + " trailing";
+    await Promise.all(
+      env.events.onClicked.emit(
+        {
+          menuItemId: "save-to-google-docs",
+          selectionText: text,
+          pageUrl: "chrome://extensions",
+        },
+        { id: 1 }
+      )
+    );
+
+    // chrome:// page skips executeScript entirely
+    expect(env.executeScriptCalls.length).toBe(0);
+    expect(env.createdTabs.length).toBe(1);
+    expect(env.createdTabs[0].url).toBe(
+      "https://docs.google.com/document/create?title=" + "a".repeat(249)
+    );
+    env.timers.clearAll();
+  });
+
+  test("getSelectedText supports textarea, input, regular selection, and null selection", () => {
+    const env = createChromeEnv();
+    const fnSrc = env.sandbox.getSelectedText.toString();
+
+    // 1. textarea
+    const textareaResult = vm.runInNewContext(`(${fnSrc})()`, {
+      document: {
+        activeElement: {
+          tagName: "TEXTAREA",
+          value: "foo\nbar\nbaz",
+          selectionStart: 4,
+          selectionEnd: 11,
+        },
+      },
+      window: { getSelection: () => ({ toString: () => "" }) },
+    });
+    expect(textareaResult).toBe("bar\nbaz");
+
+    // 2. regular DOM selection
+    const domResult = vm.runInNewContext(`(${fnSrc})()`, {
+      document: { activeElement: { tagName: "BODY" } },
+      window: { getSelection: () => ({ toString: () => "lineA\nlineB" }) },
+    });
+    expect(domResult).toBe("lineA\nlineB");
+
+    // 3. null getSelection()
+    const nullResult = vm.runInNewContext(`(${fnSrc})()`, {
+      document: { activeElement: null },
+      window: { getSelection: () => null },
+    });
+    expect(nullResult).toBe("");
+  });
+
+  test("insertTextIntoDoc waits safely when doc.body is initially null and cleans up listeners", async () => {
+    const env = createChromeEnv();
+    const mock = createMockDocsWindow();
+
+    const fnSrc = env.sandbox.insertTextIntoDoc.toString();
+    const runner = vm.createContext({
+      window: mock.win,
+      document: mock.doc,
+      DataTransfer: mock.MockDataTransfer,
+      ClipboardEvent: mock.MockClipboardEvent,
+      Date,
+      Math,
+      setTimeout,
+      clearTimeout,
+    });
+
+    // Mount half-initialized iframe (no body, no editable, loading)
+    mock.mountIframe({ readyState: "loading", hasEditable: false, hasBody: false });
+    vm.runInContext(`(${fnSrc})("Hello\\nWorld")`, runner);
+
+    expect(mock.dispatchedEvents.length).toBe(0);
+    expect(mock.win.listenerCount("pagehide")).toBe(1);
+
+    // Now Google Docs attaches its contenteditable node
+    mock.mountIframe({ readyState: "complete", hasEditable: true, hasBody: true });
+    await Bun.sleep(150);
+
+    expect(mock.dispatchedEvents.length).toBe(1);
+    expect(mock.dispatchedEvents[0].target).toBe("editable");
+    expect(mock.dispatchedEvents[0].ev.clipboardData.getData("text/plain")).toBe(
+      "Hello\nWorld"
+    );
+    expect(mock.focusCalls).toBe(1);
+    expect(mock.win.listenerCount("pagehide")).toBe(0);
+  });
+
+  test("insertTextIntoDoc cleans up timer and listener on pagehide", async () => {
+    const env = createChromeEnv();
+    const mock = createMockDocsWindow();
+
+    const fnSrc = env.sandbox.insertTextIntoDoc.toString();
+    const runner = vm.createContext({
+      window: mock.win,
+      document: mock.doc,
+      DataTransfer: mock.MockDataTransfer,
+      ClipboardEvent: mock.MockClipboardEvent,
+      Date,
+      Math,
+      setTimeout,
+      clearTimeout,
+    });
+
+    vm.runInContext(`(${fnSrc})("Never pasted")`, runner);
+    expect(mock.win.listenerCount("pagehide")).toBe(1);
+
+    mock.win.dispatchWindowEvent("pagehide");
+    expect(mock.win.listenerCount("pagehide")).toBe(0);
+
+    mock.mountIframe({ readyState: "complete", hasEditable: true });
+    await Bun.sleep(150);
+    expect(mock.dispatchedEvents.length).toBe(0);
+  });
+});
+
+describe("Firefox MV2 extension", () => {
+  test("never uses allFrames: true and passes runAt: document_start + frameId", async () => {
+    const env = createFirefoxEnv({
+      executeScript(tabId, opts) {
+        if (opts.code.includes("getSelectedText")) {
+          return Promise.resolve(["Paragraph 1\n\nParagraph 2"]);
+        }
+        return Promise.resolve([]);
+      },
+    });
+
+    await Promise.all(
+      env.events.onClicked.emit(
+        {
+          menuItemId: "save-to-google-docs",
+          selectionText: "Paragraph 1 Paragraph 2",
+          frameId: 3,
+          pageUrl:
+            "https://www.mindbodygreen.com/articles/collagen-improves-bone-and-inflammation-markers-in-female-runners-you-including-it-in",
+        },
+        { id: 12 }
+      )
+    );
+
+    expect(env.executeScriptCalls.length).toBe(1);
+    const call = env.executeScriptCalls[0];
+    expect(call.opts.allFrames).toBeUndefined();
+    expect(call.opts.frameId).toBe(3);
+    expect(call.opts.runAt).toBe("document_start");
+
+    const docTabId = env.createdTabs[0].id;
+    env.events.onUpdated.emit(
+      docTabId,
+      { status: "complete" },
+      { id: docTabId, url: "https://docs.google.com/document/d/ffdoc1/edit" }
+    );
+
+    expect(env.executeScriptCalls.length).toBe(2);
+    expect(env.executeScriptCalls[1].opts.runAt).toBe("document_start");
+    expect(env.executeScriptCalls[1].opts.code).toContain("Paragraph 1\\n\\nParagraph 2");
+    expect(env.pendingCount()).toBe(0);
+    expect(env.timers.activeCount).toBe(0);
+  });
+
+  test("never hangs when executeScript stalls in Firefox", async () => {
+    const env = createFirefoxEnv({
+      executeScript() {
+        return new Promise(() => {});
+      },
+    });
+
+    const t0 = performance.now();
+    await Promise.all(
+      env.events.onClicked.emit(
+        {
+          menuItemId: "save-to-google-docs",
+          selectionText: "Fallback works immediately",
+          frameId: 0,
+        },
+        { id: 15 }
+      )
+    );
+    const elapsed = performance.now() - t0;
+
+    expect(elapsed).toBeLessThan(1000);
+    expect(env.createdTabs.length).toBe(1);
+    env.timers.clearAll();
+  });
+
+  test("has zero listener, timer, or pendingTabs leaks on closed tabs", async () => {
+    const env = createFirefoxEnv({
+      executeScript: () => Promise.resolve(["hi"]),
+    });
+
+    for (let i = 0; i < 50; i++) {
+      await Promise.all(
+        env.events.onClicked.emit(
+          { menuItemId: "save-to-google-docs", selectionText: "hi " + i },
+          { id: 1 }
+        )
+      );
+      const created = env.createdTabs[env.createdTabs.length - 1];
+      env.events.onRemoved.emit(created.id);
+    }
+
+    expect(env.events.onUpdated.count).toBe(1);
+    expect(env.events.onRemoved.count).toBe(1);
+    expect(env.pendingCount()).toBe(0);
+    expect(env.timers.activeCount).toBe(0);
+  });
+});
+
+describe("Performance regression checks", () => {
+  test("buildTitle on 1 MB selection runs in under 5ms", () => {
+    const env = createChromeEnv();
+    const huge = "word   \n\t  ".repeat(100_000); // ~1.1 MB
+
+    const t0 = performance.now();
+    const title = env.sandbox.buildTitle(huge);
+    const elapsed = performance.now() - t0;
+
+    expect(title.length).toBe(250);
+    expect(elapsed).toBeLessThan(5);
+  });
+
+  test("10,000 unrelated tabs.onUpdated and 1,000 tabs.onRemoved events do zero storage IPC and finish in < 25ms", () => {
+    const env = createChromeEnv();
+    env.events.onStartup.emit();
+
+    const t0 = performance.now();
+    for (let i = 0; i < 10_000; i++) {
+      env.events.onUpdated.emit(i, { status: i % 2 === 0 ? "loading" : "complete" }, { id: i });
+    }
+    for (let i = 0; i < 1_000; i++) {
+      env.events.onRemoved.emit(i);
+    }
+    const elapsed = performance.now() - t0;
+
+    expect(elapsed).toBeLessThan(25);
+    expect(env.storageStats).toEqual({ get: 0, set: 0, remove: 0 });
+  });
+});

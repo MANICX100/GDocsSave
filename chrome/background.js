@@ -1,86 +1,378 @@
 const MENU_ID = "save-to-google-docs";
+const SELECTION_TIMEOUT_MS = 400;
+const PENDING_TTL_MS = 2 * 60 * 1000;
+const STORAGE_KEY_PREFIX = "pendingDoc:";
+const MAX_TITLE_CHARS = 250;
+const MAX_TITLE_SCAN_CHARS = 2048;
 
-chrome.runtime.onInstalled.addListener(() => {
-  chrome.contextMenus.create({
-    id: MENU_ID,
-    title: "Save to Google Docs",
-    contexts: ["selection"],
+// Matches Google Docs editor URLs (single-account, multi-account /u/N/, and
+// legacy Workspace /a/<domain>/), while excluding /document/create and auth pages.
+const DOC_EDITOR_URL_RE =
+  /^https:\/\/docs\.google\.com\/(?:a\/[^/?#]+\/)?document\/(?:u\/\d+\/)?d\/[^/?#]+/;
+
+const NON_SCRIPTABLE_PREFIXES = [
+  "chrome://",
+  "chrome-extension://",
+  "edge://",
+  "brave://",
+  "vivaldi://",
+  "opera://",
+  "devtools://",
+  "view-source:",
+  "https://chrome.google.com/webstore",
+  "https://chromewebstore.google.com",
+];
+
+// Map<tabId, { text: string, expiresAt: number, timerId: number }>
+const pendingTabs = new Map();
+// Prevents concurrent onUpdated events from double-injecting during async reads.
+const inFlightTabs = new Set();
+// Tracks whether chrome.storage.session may hold entries from before a SW restart.
+let sessionMightHaveOtherKeys = true;
+let knownEmptySession = false;
+
+function ensureContextMenu() {
+  chrome.contextMenus.removeAll(() => {
+    void chrome.runtime.lastError;
+    chrome.contextMenus.create(
+      {
+        id: MENU_ID,
+        title: "Save to Google Docs",
+        contexts: ["selection"],
+      },
+      () => {
+        void chrome.runtime.lastError;
+      }
+    );
   });
+}
+
+chrome.runtime.onInstalled.addListener(ensureContextMenu);
+chrome.runtime.onStartup.addListener(() => {
+  sessionMightHaveOtherKeys = false;
+  knownEmptySession = pendingTabs.size === 0;
 });
 
-// Runs in the source page to grab the exact selection
-// (info.selectionText collapses newlines).
-function getSelectedText() {
-  return window.getSelection().toString();
+function hasSessionStorage() {
+  return Boolean(chrome.storage && chrome.storage.session);
 }
 
-// Runs in the new Google Docs tab (MAIN world). Waits for the editor to
-// initialise, then pastes the text into the hidden text-event iframe that
-// Docs uses for keyboard/clipboard input.
-function insertTextIntoDoc(text) {
-  const deadline = Date.now() + 30000;
-  const timer = setInterval(() => {
-    const iframe = document.querySelector("iframe.docs-texteventtarget-iframe");
-    const doc =
-      iframe &&
-      (iframe.contentDocument ||
-        (iframe.contentWindow && iframe.contentWindow.document));
-    if (doc) {
-      clearInterval(timer);
-      const target = doc.activeElement || doc.body;
-      const data = new DataTransfer();
-      data.setData("text/plain", text);
-      target.dispatchEvent(
-        new ClipboardEvent("paste", {
-          clipboardData: data,
-          bubbles: true,
-          cancelable: true,
-        })
-      );
-    } else if (Date.now() > deadline) {
-      clearInterval(timer);
-    }
-  }, 400);
+function storageKey(tabId) {
+  return STORAGE_KEY_PREFIX + tabId;
 }
+
+function removeSessionEntry(tabId) {
+  if (!hasSessionStorage()) return;
+  try {
+    chrome.storage.session.remove(storageKey(tabId)).catch(() => {});
+  } catch (_) {
+    // Ignore storage cleanup errors.
+  }
+}
+
+function updateEmptySessionFlag() {
+  if (pendingTabs.size === 0 && !sessionMightHaveOtherKeys) {
+    knownEmptySession = true;
+  }
+}
+
+function clearPending(tabId) {
+  const entry = pendingTabs.get(tabId);
+  if (entry) {
+    clearTimeout(entry.timerId);
+    pendingTabs.delete(tabId);
+    removeSessionEntry(tabId);
+    updateEmptySessionFlag();
+  } else if (!knownEmptySession) {
+    removeSessionEntry(tabId);
+  }
+}
+
+function savePending(tabId, text) {
+  const existing = pendingTabs.get(tabId);
+  if (existing) {
+    clearTimeout(existing.timerId);
+    pendingTabs.delete(tabId);
+  }
+
+  const expiresAt = Date.now() + PENDING_TTL_MS;
+  const timerId = setTimeout(() => {
+    clearPending(tabId);
+  }, PENDING_TTL_MS);
+
+  pendingTabs.set(tabId, { text, expiresAt, timerId });
+  knownEmptySession = false;
+
+  if (hasSessionStorage()) {
+    try {
+      chrome.storage.session
+        .set({ [storageKey(tabId)]: { text, expiresAt } })
+        .catch(() => {});
+    } catch (_) {
+      // Quota exceeded or unavailable; in-memory Map still serves the tab.
+    }
+  }
+}
+
+async function consumePending(tabId) {
+  const mem = pendingTabs.get(tabId);
+  if (mem) {
+    clearTimeout(mem.timerId);
+    pendingTabs.delete(tabId);
+    removeSessionEntry(tabId);
+    updateEmptySessionFlag();
+    return Date.now() <= mem.expiresAt ? mem.text : null;
+  }
+
+  if (knownEmptySession || !hasSessionStorage()) return null;
+
+  const key = storageKey(tabId);
+  try {
+    const stored = await chrome.storage.session.get(key);
+    const entry = stored && stored[key];
+    if (!entry) return null;
+    removeSessionEntry(tabId);
+    return Date.now() <= entry.expiresAt ? entry.text : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function withTimeout(promise, ms) {
+  let timerId;
+  const timeout = new Promise((_, reject) => {
+    timerId = setTimeout(() => reject(new Error("timeout")), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    clearTimeout(timerId);
+  });
+}
+
+function isScriptableUrl(url) {
+  if (typeof url !== "string" || !url) return true;
+  for (let i = 0; i < NON_SCRIPTABLE_PREFIXES.length; i++) {
+    if (url.startsWith(NON_SCRIPTABLE_PREFIXES[i])) return false;
+  }
+  return true;
+}
+
+function isGoogleDocEditorUrl(url) {
+  return typeof url === "string" && DOC_EDITOR_URL_RE.test(url);
+}
+
+function buildTitle(text) {
+  const cleaned = text
+    .trimStart()
+    .slice(0, MAX_TITLE_SCAN_CHARS)
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  if (cleaned.length <= MAX_TITLE_CHARS) return cleaned;
+  let end = MAX_TITLE_CHARS;
+  const code = cleaned.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) {
+    end -= 1;
+  }
+  return cleaned.slice(0, end);
+}
+
+function safeEncodeURIComponent(str) {
+  try {
+    return encodeURIComponent(str);
+  } catch (_) {
+    // Strip any lone UTF-16 surrogates from malformed page text.
+    return encodeURIComponent(
+      str.replace(
+        /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+        ""
+      )
+    );
+  }
+}
+
+// Runs in the clicked frame of the source page to preserve newlines
+// (info.selectionText collapses newlines into spaces).
+function getSelectedText() {
+  const active = document.activeElement;
+  if (
+    active &&
+    (active.tagName === "TEXTAREA" ||
+      (active.tagName === "INPUT" &&
+        typeof active.selectionStart === "number" &&
+        typeof active.selectionEnd === "number"))
+  ) {
+    const value = active.value;
+    if (typeof value === "string") {
+      const selected = value.slice(active.selectionStart, active.selectionEnd);
+      if (selected) return selected;
+    }
+  }
+  const sel = window.getSelection();
+  return sel ? sel.toString() : "";
+}
+
+// Runs in the new Google Docs tab (MAIN world). Waits for the editor's hidden
+// text-event iframe to become editable, then dispatches a synthetic paste
+// event without touching the OS clipboard.
+function insertTextIntoDoc(text) {
+  const DEADLINE = Date.now() + 30000;
+  const INITIAL_DELAY_MS = 100;
+  const MAX_DELAY_MS = 250;
+  let delay = INITIAL_DELAY_MS;
+  let timerId = null;
+  let stopped = false;
+
+  function cleanup() {
+    stopped = true;
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+    window.removeEventListener("pagehide", cleanup);
+  }
+
+  function tryPaste() {
+    if (stopped) return;
+    try {
+      const iframe = document.querySelector(
+        "iframe.docs-texteventtarget-iframe"
+      );
+      const win = iframe && iframe.contentWindow;
+      const doc = iframe && (iframe.contentDocument || (win && win.document));
+      const target =
+        doc &&
+        (doc.querySelector('[contenteditable="true"], [contenteditable=""]') ||
+          (doc.readyState === "complete" && (doc.activeElement || doc.body)));
+
+      if (target) {
+        cleanup();
+        const DT = (win && win.DataTransfer) || DataTransfer;
+        const CE = (win && win.ClipboardEvent) || ClipboardEvent;
+        const data = new DT();
+        data.setData("text/plain", text);
+        if (typeof target.focus === "function") {
+          target.focus();
+        }
+        target.dispatchEvent(
+          new CE("paste", {
+            clipboardData: data,
+            bubbles: true,
+            cancelable: true,
+          })
+        );
+        return;
+      }
+    } catch (_) {
+      // Iframe may still be initializing; retry until deadline.
+    }
+
+    if (Date.now() >= DEADLINE) {
+      cleanup();
+      return;
+    }
+    timerId = setTimeout(tryPaste, delay);
+    if (delay < MAX_DELAY_MS) {
+      delay = Math.min(MAX_DELAY_MS, delay + 50);
+    }
+  }
+
+  window.addEventListener("pagehide", cleanup, { once: true });
+  tryPaste();
+}
+
+async function readExactSelection(info, tab) {
+  const fallback = info.selectionText || "";
+  if (!tab || typeof tab.id !== "number" || tab.id < 0) {
+    return fallback;
+  }
+  if (!isScriptableUrl(info.frameUrl || info.pageUrl || tab.url)) {
+    return fallback;
+  }
+
+  // Target ONLY the frame where the context menu was clicked (never
+  // allFrames: true) and inject immediately so lazy/stalled ad iframes on
+  // the page can never block or hang executeScript waiting for document_idle.
+  const frameId =
+    typeof info.frameId === "number" && info.frameId >= 0 ? info.frameId : 0;
+  try {
+    const results = await withTimeout(
+      chrome.scripting.executeScript({
+        target: { tabId: tab.id, frameIds: [frameId] },
+        injectImmediately: true,
+        func: getSelectedText,
+      }),
+      SELECTION_TIMEOUT_MS
+    );
+    const hit = results && results[0] && results[0].result;
+    if (typeof hit === "string" && /\S/.test(hit)) {
+      return hit;
+    }
+  } catch (_) {
+    // Fall back to info.selectionText (restricted page, cross-origin frame, or timeout).
+  }
+  return fallback;
+}
+
+async function handleDocTabReady(tabId) {
+  if (inFlightTabs.has(tabId)) return;
+  if (!pendingTabs.has(tabId) && knownEmptySession) return;
+
+  inFlightTabs.add(tabId);
+  try {
+    const text = await consumePending(tabId);
+    if (text === null) return;
+
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      world: "MAIN",
+      injectImmediately: true,
+      func: insertTextIntoDoc,
+      args: [text],
+    });
+  } catch (_) {
+    // Tab may have been closed or navigated away before injection completed.
+  } finally {
+    inFlightTabs.delete(tabId);
+  }
+}
+
+// Top-level listeners (required for MV3 service worker wakeup & zero listener leaks).
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.status !== "complete") return;
+  if (!isGoogleDocEditorUrl(tab && tab.url)) return;
+  handleDocTabReady(tabId);
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  inFlightTabs.delete(tabId);
+  clearPending(tabId);
+});
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== MENU_ID) return;
 
-  let text = info.selectionText || "";
+  const text = await readExactSelection(info, tab);
+  const title = buildTitle(text);
+  if (!title) return;
 
-  if (tab && typeof tab.id === "number" && tab.id >= 0) {
-    try {
-      const results = await chrome.scripting.executeScript({
-        target: { tabId: tab.id, allFrames: true },
-        func: getSelectedText,
-      });
-      const hit = results
-        .map((r) => r && r.result)
-        .find((s) => s && s.trim());
-      if (hit) text = hit;
-    } catch (_) {
-      // Fall back to info.selectionText (e.g. pages we cannot script).
-    }
-  }
-
-  if (!text.trim()) return;
-
-  const title = text.trim().replace(/\s+/g, " ").slice(0, 250);
   const url =
     "https://docs.google.com/document/create?title=" +
-    encodeURIComponent(title);
+    safeEncodeURIComponent(title);
 
-  const created = await chrome.tabs.create({ url });
+  let created;
+  try {
+    created = await chrome.tabs.create({ url });
+  } catch (_) {
+    return;
+  }
+  if (!created || typeof created.id !== "number") return;
 
-  const onUpdated = (tabId, changeInfo) => {
-    if (tabId !== created.id || changeInfo.status !== "complete") return;
-    chrome.tabs.onUpdated.removeListener(onUpdated);
-    chrome.scripting.executeScript({
-      target: { tabId },
-      world: "MAIN",
-      func: insertTextIntoDoc,
-      args: [text],
-    });
-  };
-  chrome.tabs.onUpdated.addListener(onUpdated);
+  savePending(created.id, text);
+
+  if (
+    created.status === "complete" &&
+    isGoogleDocEditorUrl(created.url || created.pendingUrl)
+  ) {
+    handleDocTabReady(created.id);
+  }
 });
