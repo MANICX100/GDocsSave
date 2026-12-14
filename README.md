@@ -20,11 +20,17 @@ Highlight text and press **Alt+Shift+G** or click the **Save to Google Docs**
 toolbar button. The extension opens a new Google Doc with the selection as
 its title and contents. You can also use the right-click menu.
 
-**Vivaldi and BazQux Reader** — Use the shortcut or toolbar button for
-headlines that start with an emoji. Opening the right-click menu can freeze
-the reader before you choose a command. Both alternatives keep the emoji.
-If the shortcut is already taken, assign another in the browser’s extension
-shortcuts settings.
+**Vivaldi and BazQux Reader** — In the Chromium extension, allow access
+to `https://bazqux.com` to protect the reader when opening the right-click
+menu on a link selection that starts with an emoji. Without access, use
+the toolbar or shortcut for these selections.
+
+Chromium can freeze while preparing “Copy link to highlight” before you
+choose a command. On affected selections the extension briefly marks the
+link as editable while the browser builds its native menu, then restores it.
+You may see editing commands in place of link options. The full selection,
+including the emoji, stays intact. The menu handler runs locally and sends
+no text to Google until you choose Save.
 
 ## How it works
 

@@ -913,3 +913,81 @@ for (const [browser, createEnv] of [
     expect(env.pendingCount()).toBe(0);
   });
 }
+
+describe("BazQux native selection menu", () => {
+  const manifest = JSON.parse(readFileSync(join(ROOT, "chrome/manifest.json"), "utf8"));
+
+  test("updates open reader tabs even if one closes during installation", async () => {
+    const env = createChromeEnv({
+      executeScript: async ({ target }) => {
+        if (target.tabId === 2) throw new Error("tab closed");
+      },
+    });
+    env.chrome.tabs.query = async ({ url }) => {
+      expect(url).toBe("https://bazqux.com/*");
+      return [{ id: 1, discarded: true }, { id: 2 }, { id: 3 }];
+    };
+    env.events.onInstalled.emit();
+    await Promise.resolve();
+    expect(env.executeScriptCalls).toEqual([
+      { target: { tabId: 2 }, files: ["bazqux.js"] },
+      { target: { tabId: 3 }, files: ["bazqux.js"] },
+    ]);
+    expect(env.menuItems.size).toBe(1);
+  });
+
+  function mount(text, editable = false) {
+    const [script] = manifest.content_scripts;
+    expect(script.matches).toEqual(["https://bazqux.com/*"]);
+    const listeners = new Set();
+    const timers = [];
+    const link = {
+      isContentEditable: editable,
+      hasAttribute: () => false,
+      removeAttribute(name) {
+        if (name === "contenteditable") this.contentEditable = "inherit";
+      },
+    };
+    const target = { closest: () => link };
+    const selection = {
+      isCollapsed: !text,
+      rangeCount: 1,
+      getRangeAt: () => ({
+        startContainer: { nodeType: 3, data: "prefix" + text },
+        startOffset: 6,
+        intersectsNode: node => node === link,
+      }),
+    };
+    const sandbox = vm.createContext({
+      location: { hostname: "bazqux.com" },
+      window: {
+        addEventListener: (type, fn) => {
+          expect(type).toBe("contextmenu");
+          listeners.add(fn);
+        },
+        getSelection: () => selection,
+      },
+      setTimeout: fn => timers.push(fn),
+    });
+    const source = readFileSync(join(ROOT, "chrome", script.js[0]), "utf8");
+    vm.runInContext(source, sandbox);
+    vm.runInContext(source, sandbox);
+    expect(listeners.size).toBe(1);
+    for (const fn of listeners) fn({ target });
+    return { link, timers };
+  }
+
+  test("bypasses highlight generation only while opening the menu", () => {
+    const { link, timers } = mount("🧣 A news\u00adletter");
+    expect(link.contentEditable).toBe("plaintext-only");
+    expect(timers).toHaveLength(1);
+    timers.shift()();
+    expect(link.contentEditable).toBe("inherit");
+  });
+
+  test("leaves normal menus, collapsed selections and editors alone", () => {
+    expect(mount("An ordinary title").timers).toHaveLength(0);
+    expect(mount("").timers).toHaveLength(0);
+    expect(mount("🧣 Title", true).timers).toHaveLength(0);
+  });
+});

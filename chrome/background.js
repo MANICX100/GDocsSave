@@ -32,6 +32,17 @@ let sessionMightHaveOtherKeys = true;
 let knownEmptySession = false;
 
 function ensureContextMenu() {
+  // Static content scripts only run on navigation. Cover open tabs on update.
+  chrome.tabs.query({ url: "https://bazqux.com/*" }).then((tabs) => {
+    for (const tab of tabs) {
+      if (tab.discarded || typeof tab.id !== "number") continue;
+      chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        files: ["bazqux.js"],
+      }).catch(() => {});
+    }
+  }).catch(() => {});
+
   chrome.contextMenus.removeAll(() => {
     void chrome.runtime.lastError;
     chrome.contextMenus.create(
