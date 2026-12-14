@@ -16,10 +16,15 @@
 [![Tests](https://img.shields.io/badge/Tests-Bun-f9f1e1?style=flat-square&logo=bun&logoColor=14151a)](#run-tests)
 [![Packaging](https://img.shields.io/badge/Packaging-Python%203-3776AB?style=flat-square&logo=python&logoColor=white)](#build-packages-yourself)
 
-A tiny Chrome + Firefox extension that adds a **"Save to Google Docs"**
-right-click context menu for highlighted text. Clicking it opens a new
-Google Doc in a new tab with the highlighted text as **both the title and
-the contents** of the document.
+Highlight text and press **Alt+Shift+G** or click the **Save to Google Docs**
+toolbar button. The extension opens a new Google Doc with the selection as
+its title and contents. You can also use the right-click menu.
+
+**Vivaldi and BazQux Reader** — Use the shortcut or toolbar button for
+headlines that start with an emoji. Opening the right-click menu can freeze
+the reader before you choose a command. Both alternatives keep the emoji.
+If the shortcut is already taken, assign another in the browser’s extension
+shortcuts settings.
 
 ## How it works
 
@@ -27,10 +32,10 @@ Google Docs supports pre-filling a new document's *title* via URL
 (`https://docs.google.com/document/create?title=...`), but has no URL
 parameter for the body. So the extension:
 
-1. On BazQux Reader, uses the text supplied by the context menu to avoid
-   forcing a layout of the feed. The browser may flatten line breaks into
-   spaces. Elsewhere, it reads the clicked frame to preserve line breaks
-   and falls back to the menu text after 400 ms.
+1. The shortcut and toolbar read the current selection in the main frame.
+   The context menu also works in embedded frames. It uses the browser’s
+   selection text on BazQux, where line breaks may become spaces. Elsewhere
+   it reads the clicked frame and falls back to menu text after 400 ms.
 2. Opens a new tab at `docs.google.com/document/create?title=<selection>`
    (the same thing `docs.new` points at).
 3. Once the Google Docs editor finishes loading, injects the highlighted

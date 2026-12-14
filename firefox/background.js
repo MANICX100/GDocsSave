@@ -129,6 +129,7 @@ function safeEncodeURIComponent(str) {
 // (info.selectionText collapses newlines into spaces).
 function getSelectedText() {
   const active = document.activeElement;
+  if (active && active.tagName === "INPUT" && active.type === "password") return "";
   if (
     active &&
     (active.tagName === "TEXTAREA" ||
@@ -285,9 +286,15 @@ browser.tabs.onRemoved.addListener((tabId) => {
   clearPending(tabId);
 });
 
-browser.contextMenus.onClicked.addListener(async (info, tab) => {
-  if (info.menuItemId !== MENU_ID) return;
+browser.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId === MENU_ID) return saveSelection(info, tab);
+});
 
+// Opening the native selection menu can hang Vivaldi before onClicked fires.
+// Both the toolbar button and its shortcut bypass that menu.
+browser.browserAction.onClicked.addListener((tab) => saveSelection({}, tab));
+
+async function saveSelection(info, tab) {
   const text = await readExactSelection(info, tab);
   const title = buildTitle(text);
   if (!title) return;
@@ -309,4 +316,4 @@ browser.contextMenus.onClicked.addListener(async (info, tab) => {
   if (created.status === "complete" && isGoogleDocEditorUrl(created.url)) {
     handleDocTabReady(created.id);
   }
-});
+}

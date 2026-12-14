@@ -200,6 +200,7 @@ function safeEncodeURIComponent(str) {
 // (info.selectionText collapses newlines into spaces).
 function getSelectedText() {
   const active = document.activeElement;
+  if (active && active.tagName === "INPUT" && active.type === "password") return "";
   if (
     active &&
     (active.tagName === "TEXTAREA" ||
@@ -360,9 +361,26 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   clearPending(tabId);
 });
 
-chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  if (info.menuItemId !== MENU_ID) return;
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId === MENU_ID) return saveSelection(info, tab);
+});
 
+// Opening the native selection menu can hang Vivaldi before onClicked fires.
+// Both the toolbar button and its shortcut bypass that menu.
+chrome.action.onClicked.addListener((tab) => saveSelection({}, tab));
+chrome.commands.onCommand.addListener(async (command, tab) => {
+  if (command !== "save-selection") return;
+  if (!tab) {
+    try {
+      [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    } catch (_) {
+      return;
+    }
+  }
+  return saveSelection({}, tab);
+});
+
+async function saveSelection(info, tab) {
   const text = await readExactSelection(info, tab);
   const title = buildTitle(text);
   if (!title) return;
@@ -387,4 +405,4 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   ) {
     handleDocTabReady(created.id);
   }
-});
+}

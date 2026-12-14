@@ -76,6 +76,8 @@ function createChromeEnv(overrides = {}) {
   const onRemoved = makeEvent();
 
   const chrome = {
+    action: { onClicked: makeEvent() },
+    commands: { onCommand: makeEvent() },
     runtime: {
       lastError: null,
       onInstalled,
@@ -188,6 +190,7 @@ function createFirefoxEnv(overrides = {}) {
   const onRemoved = makeEvent();
 
   const browser = {
+    browserAction: { onClicked: makeEvent() },
     runtime: {
       lastError: null,
     },
@@ -622,6 +625,21 @@ describe("Chrome MV3 extension", () => {
     expect(nullResult).toBe("");
   });
 
+  test("shortcut looks up the active tab only when omitted by the browser", async () => {
+    const env = createChromeEnv({
+      executeScript: async () => [{ result: "🧣 A headline" }],
+    });
+    env.chrome.tabs.query = async () => [{ id: 45 }];
+    for (const tab of [{ id: 7 }, undefined]) {
+      await Promise.all(env.chrome.commands.onCommand.emit("save-selection", tab));
+      expect(env.executeScriptCalls.at(-1).target.tabId).toBe(tab?.id ?? 45);
+      const doc = env.createdTabs.at(-1);
+      expect(new URL(doc.url).searchParams.get("title")).toBe("🧣 A headline");
+      env.events.onRemoved.emit(doc.id);
+    }
+    expect(env.timers.activeCount).toBe(0);
+  });
+
   test("insertTextIntoDoc waits safely when doc.body is initially null and cleans up listeners", async () => {
     const env = createChromeEnv();
     const mock = createMockDocsWindow();
@@ -813,6 +831,52 @@ for (const [browser, createEnv] of [
   ["Chromium", createChromeEnv],
   ["Firefox", createFirefoxEnv],
 ]) {
+  test(`${browser} saves a leading emoji via the toolbar or shortcut without a context menu`, async () => {
+    const title = '🧣 "A news\u00adletter title"';
+    const chromium = browser === "Chromium";
+    const manifest = JSON.parse(readFileSync(join(
+      ROOT, chromium ? "chrome" : "firefox", "manifest.json"
+    ), "utf8"));
+    const command = chromium ? "save-selection" : "_execute_browser_action";
+    expect(manifest.commands[command].suggested_key.default).toBe("Alt+Shift+G");
+    const env = createEnv({
+      executeScript: async () => chromium ? [{ result: title }] : [title],
+    });
+    const action = chromium ? env.chrome.action : env.browser.browserAction;
+    await Promise.all(action.onClicked.emit({ id: 42, url: "https://bazqux.com/" }));
+    const [doc] = env.createdTabs;
+    expect(new URL(doc.url).searchParams.get("title")).toBe(title);
+    env.events.onUpdated.emit(doc.id, { status: "complete" }, {
+      url: "https://docs.google.com/document/d/test/edit",
+    });
+    await Promise.resolve();
+    expect(env.executeScriptCalls).toHaveLength(2);
+    const paste = env.executeScriptCalls[1];
+    if (chromium) expect(paste.args).toEqual([title]);
+    else expect(paste.opts.code).toContain(JSON.stringify(title));
+    expect(env.timers.activeCount).toBe(0);
+    expect(env.pendingCount()).toBe(0);
+  });
+
+  test(`${browser} toolbar does nothing without a readable selection`, async () => {
+    const env = createEnv();
+    const action = env.chrome?.action || env.browser.browserAction;
+    await Promise.all(action.onClicked.emit({ id: 42 }));
+    expect(env.executeScriptCalls).toHaveLength(1);
+    expect(env.createdTabs).toHaveLength(0);
+    expect(env.timers.activeCount).toBe(0);
+  });
+
+  test(`${browser} does not read selected passwords`, () => {
+    const env = createEnv();
+    const activeElement = {
+      tagName: "INPUT", type: "password", value: "private", selectionStart: 0, selectionEnd: 7,
+    };
+    expect(vm.runInNewContext(`(${env.sandbox.getSelectedText})()`, {
+      document: { activeElement },
+    })).toBe("");
+  });
+
   test(`${browser} saves a BazQux title without executing code in the reader`, async () => {
     const env = createEnv();
     const title = "Newsletter title & subtitle";

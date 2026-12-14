@@ -1,8 +1,17 @@
 {
   "manifest_version": 3,
   "name": "Save to Google Docs",
-  "version": "1.2",
-  "description": "Right-click highlighted text to save it to a new Google Doc, using the text as both title and contents.",
+  "version": "1.3",
+  "description": "Save highlighted text as the title and contents of a new Google Doc using the toolbar, shortcut or context menu.",
+  "action": {
+    "default_title": "Save to Google Docs"
+  },
+  "commands": {
+    "save-selection": {
+      "description": "Save selection to Google Docs",
+      "suggested_key": { "default": "Alt+Shift+G" }
+    }
+  },
   "permissions": ["contextMenus", "scripting", "activeTab", "storage"],
   "host_permissions": ["https://docs.google.com/*"],
   "background": {
