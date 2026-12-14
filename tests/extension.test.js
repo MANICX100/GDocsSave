@@ -808,3 +808,44 @@ describe("Performance regression checks", () => {
     expect(env.storageStats).toEqual({ get: 0, set: 0, remove: 0 });
   });
 });
+
+for (const [browser, createEnv] of [
+  ["Chromium", createChromeEnv],
+  ["Firefox", createFirefoxEnv],
+]) {
+  test(`${browser} saves a BazQux title without executing code in the reader`, async () => {
+    const env = createEnv();
+    const title = "Newsletter title & subtitle";
+    await Promise.all(
+      env.events.onClicked.emit(
+        {
+          menuItemId: "save-to-google-docs",
+          pageUrl: "https://bazqux.com/reader/view/feed/example",
+          frameId: 0,
+          selectionText: title,
+        },
+        { id: 42 }
+      )
+    );
+    const [doc] = env.createdTabs;
+    expect(doc.url).toBe(
+      "https://docs.google.com/document/create?title=" + encodeURIComponent(title)
+    );
+    expect(env.executeScriptCalls).toHaveLength(0);
+    env.events.onUpdated.emit(
+      doc.id,
+      { status: "complete" },
+      { url: "https://docs.google.com/document/d/test/edit" }
+    );
+    await Promise.resolve();
+    expect(env.executeScriptCalls).toHaveLength(1);
+    const [paste] = env.executeScriptCalls;
+    if (browser === "Chromium") {
+      expect(paste.args).toEqual([title]);
+    } else {
+      expect(paste.opts.code).toContain(JSON.stringify(title));
+    }
+    expect(env.timers.activeCount).toBe(0);
+    expect(env.pendingCount()).toBe(0);
+  });
+}

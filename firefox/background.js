@@ -9,6 +9,8 @@ const MAX_TITLE_SCAN_CHARS = 2048;
 const DOC_EDITOR_URL_RE =
   /^https:\/\/docs\.google\.com\/(?:a\/[^/?#]+\/)?document\/(?:u\/\d+\/)?d\/[^/?#]+/;
 
+const BAZQUX_URL_RE = /^https?:\/\/(?:[\w-]+\.)*bazqux\.com(?=[:/]|$)/i;
+
 const NON_SCRIPTABLE_PREFIXES = [
   "about:debugging",
   "about:config",
@@ -18,7 +20,6 @@ const NON_SCRIPTABLE_PREFIXES = [
   "about:preferences",
   "moz-extension://",
   "view-source:",
-  "https://addons.mozilla.org",
 ];
 
 // Map<tabId, { text: string, expiresAt: number, timerId: number }>
@@ -81,6 +82,9 @@ function withTimeout(promise, ms) {
 
 function isScriptableUrl(url) {
   if (typeof url !== "string" || !url) return true;
+  if (url.startsWith("https://")) {
+    return !url.startsWith("https://addons.mozilla.org");
+  }
   for (let i = 0; i < NON_SCRIPTABLE_PREFIXES.length; i++) {
     if (url.startsWith(NON_SCRIPTABLE_PREFIXES[i])) return false;
   }
@@ -219,7 +223,13 @@ async function readExactSelection(info, tab) {
   if (!tab || typeof tab.id !== "number" || tab.id < 0) {
     return fallback;
   }
-  if (!isScriptableUrl(info.frameUrl || info.pageUrl || tab.url)) {
+  // Rereading a selection can force layout of the entire BazQux feed.
+  // The background timeout cannot interrupt synchronous work in the renderer.
+  const pageUrl = info.pageUrl || tab.url || info.frameUrl;
+  if (fallback && BAZQUX_URL_RE.test(pageUrl)) {
+    return fallback;
+  }
+  if (!isScriptableUrl(info.frameUrl || pageUrl)) {
     return fallback;
   }
 

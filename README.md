@@ -27,9 +27,10 @@ Google Docs supports pre-filling a new document's *title* via URL
 (`https://docs.google.com/document/create?title=...`), but has no URL
 parameter for the body. So the extension:
 
-1. Reads the exact highlighted text (preserving newlines) from only the
-   clicked frame immediately with a fast timeout fallback to
-   `info.selectionText`, so ad-heavy or slow/lazy-iframe pages never hang.
+1. On BazQux Reader, uses the text supplied by the context menu to avoid
+   forcing a layout of the feed. The browser may flatten line breaks into
+   spaces. Elsewhere, it reads the clicked frame to preserve line breaks
+   and falls back to the menu text after 400 ms.
 2. Opens a new tab at `docs.google.com/document/create?title=<selection>`
    (the same thing `docs.new` points at).
 3. Once the Google Docs editor finishes loading, injects the highlighted
@@ -42,7 +43,7 @@ You must be signed in to a Google account for the doc to be created.
 
 ### Chrome / Edge / Brave
 
-1. Go to `chrome://extensions`
+1. Go to `chrome://extensions` (or `vivaldi://extensions` in Vivaldi)
 2. Enable **Developer mode**
 3. Click **Load unpacked** and select the `chrome/` folder
 
