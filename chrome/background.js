@@ -150,12 +150,14 @@ async function consumePending(tabId) {
 }
 
 function withTimeout(promise, ms) {
-  let timerId;
-  const timeout = new Promise((_, reject) => {
-    timerId = setTimeout(() => reject(new Error("timeout")), ms);
-  });
-  return Promise.race([promise, timeout]).finally(() => {
-    clearTimeout(timerId);
+  // An unavailable or late selection uses the same fallback as an empty one.
+  return new Promise(resolve => {
+    const timerId = setTimeout(resolve, ms);
+    function finish(results) {
+      clearTimeout(timerId);
+      resolve(results);
+    }
+    promise.then(finish, () => finish());
   });
 }
 
@@ -233,69 +235,58 @@ function getSelectedText() {
 // text-event iframe to become editable, then dispatches a synthetic paste
 // event without touching the OS clipboard.
 function insertTextIntoDoc(text) {
-  const DEADLINE = Date.now() + 30000;
-  const INITIAL_DELAY_MS = 100;
-  const MAX_DELAY_MS = 250;
-  let delay = INITIAL_DELAY_MS;
-  let timerId = null;
-  let stopped = false;
+  function tryPaste() {
+    try {
+      const iframe = document.querySelector("iframe.docs-texteventtarget-iframe");
+      const win = iframe && iframe.contentWindow;
+      const doc = iframe && (iframe.contentDocument || (win && win.document));
+      // A newly created about:blank iframe already has a "complete" body.
+      const target = doc && (doc.querySelector(
+        '[contenteditable="true" i], [contenteditable=""], [contenteditable="plaintext-only" i]'
+      ) || (doc.designMode === "on" && doc.body));
+      if (!target) return false;
+
+      target.focus();
+      const data = new win.DataTransfer();
+      data.setData("text/plain", text);
+      const event = new win.ClipboardEvent("paste", {
+        clipboardData: data, bubbles: true, cancelable: true,
+      });
+
+      // Synthetic paste has no default insertion. Retry only when nobody
+      // read the clipboard data or canceled the event during dispatch.
+      let read = false;
+      const getData = () => {
+        read = true;
+        return data;
+      };
+      Object.defineProperty(event, "clipboardData", { get: getData });
+      return !target.dispatchEvent(event) || read;
+    } catch (_) {
+      // Docs can replace the iframe while setting up its editor.
+      return false;
+    }
+  }
+
+  if (tryPaste()) return;
+  const deadline = Date.now() + 30000;
+  let delay = 100;
+  let timerId = setTimeout(retry, delay);
+  window.addEventListener("pagehide", cleanup, { once: true });
 
   function cleanup() {
-    stopped = true;
-    if (timerId !== null) {
-      clearTimeout(timerId);
-      timerId = null;
-    }
+    clearTimeout(timerId);
     window.removeEventListener("pagehide", cleanup);
   }
 
-  function tryPaste() {
-    if (stopped) return;
-    try {
-      const iframe = document.querySelector(
-        "iframe.docs-texteventtarget-iframe"
-      );
-      const win = iframe && iframe.contentWindow;
-      const doc = iframe && (iframe.contentDocument || (win && win.document));
-      const target =
-        doc &&
-        (doc.querySelector('[contenteditable="true"], [contenteditable=""]') ||
-          (doc.readyState === "complete" && (doc.activeElement || doc.body)));
-
-      if (target) {
-        cleanup();
-        const DT = (win && win.DataTransfer) || DataTransfer;
-        const CE = (win && win.ClipboardEvent) || ClipboardEvent;
-        const data = new DT();
-        data.setData("text/plain", text);
-        if (typeof target.focus === "function") {
-          target.focus();
-        }
-        target.dispatchEvent(
-          new CE("paste", {
-            clipboardData: data,
-            bubbles: true,
-            cancelable: true,
-          })
-        );
-        return;
-      }
-    } catch (_) {
-      // Iframe may still be initializing; retry until deadline.
-    }
-
-    if (Date.now() >= DEADLINE) {
+  function retry() {
+    if (Date.now() >= deadline || tryPaste()) {
       cleanup();
       return;
     }
-    timerId = setTimeout(tryPaste, delay);
-    if (delay < MAX_DELAY_MS) {
-      delay = Math.min(MAX_DELAY_MS, delay + 50);
-    }
+    delay = Math.min(250, delay + 50);
+    timerId = setTimeout(retry, delay);
   }
-
-  window.addEventListener("pagehide", cleanup, { once: true });
-  tryPaste();
 }
 
 async function readExactSelection(info, tab) {
@@ -362,7 +353,8 @@ async function handleDocTabReady(tabId) {
 
 // Top-level listeners (required for MV3 service worker wakeup & zero listener leaks).
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (changeInfo.status !== "complete") return;
+  // Docs can replace the create URL after the tab has finished loading.
+  if (changeInfo.status !== "complete" && !(changeInfo.url && tab.status === "complete")) return;
   if (!isGoogleDocEditorUrl(tab && tab.url)) return;
   handleDocTabReady(tabId);
 });

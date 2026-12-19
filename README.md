@@ -44,11 +44,16 @@ parameter for the body. So the extension:
    it reads the clicked frame and falls back to menu text after 400 ms.
 2. Opens a new tab at `docs.google.com/document/create?title=<selection>`
    (the same thing `docs.new` points at).
-3. Once the Google Docs editor finishes loading, injects the highlighted
-   text into the document by dispatching a synthetic paste event into the
-   Docs editor without touching your OS clipboard.
+3. Waits for the editor's input area to become editable and sends a paste
+   event with the full selection. If the editor ignores the event during
+   startup, the extension retries for up to 30 seconds. It stops when a
+   handler reads the clipboard data or cancels the event, or when you
+   leave the page. Your system clipboard stays unchanged.
 
 You must be signed in to a Google account for the doc to be created.
+The extension cannot confirm that Google saved the text. If the body
+is still blank after 30 seconds, copy the original selection and paste it
+into the existing document.
 
 ## Install — unpacked (development)
 

@@ -257,7 +257,7 @@ function createFirefoxEnv(overrides = {}) {
   };
 }
 
-function createMockDocsWindow() {
+function createMockDocsWindow(firefox = false) {
   const listeners = new Map();
   let iframe = null;
   const dispatchedEvents = [];
@@ -278,7 +278,9 @@ function createMockDocsWindow() {
   class MockClipboardEvent {
     constructor(type, init = {}) {
       this.type = type;
-      this.clipboardData = init.clipboardData;
+      // Firefox creates its own store and ignores the clipboardData option.
+      this.clipboardData = firefox ? new MockDataTransfer() : init.clipboardData;
+      if (firefox && init.dataType) this.clipboardData.setData(init.dataType, init.data);
       this.bubbles = Boolean(init.bubbles);
       this.cancelable = Boolean(init.cancelable);
     }
@@ -311,7 +313,7 @@ function createMockDocsWindow() {
     },
   };
 
-  function mountIframe({ readyState = "complete", hasEditable = true, hasBody = true } = {}) {
+  function mountIframe({ readyState = "complete", hasEditable = true, hasBody = true, paste } = {}) {
     const editableNode = hasEditable
       ? {
           focus() {
@@ -319,7 +321,7 @@ function createMockDocsWindow() {
           },
           dispatchEvent(ev) {
             dispatchedEvents.push({ target: "editable", ev });
-            return true;
+            return paste ? paste(ev) : false;
           },
         }
       : null;
@@ -340,6 +342,7 @@ function createMockDocsWindow() {
       contentWindow: {
         DataTransfer: MockDataTransfer,
         ClipboardEvent: MockClipboardEvent,
+        wrappedJSObject: { ClipboardEvent: MockClipboardEvent },
       },
       contentDocument: {
         readyState,
@@ -831,6 +834,114 @@ for (const [browser, createEnv] of [
   ["Chromium", createChromeEnv],
   ["Firefox", createFirefoxEnv],
 ]) {
+  function editor() {
+    const mock = createMockDocsWindow(browser === "Firefox");
+    const { sandbox } = createEnv();
+    let now = 0;
+    const timers = new Set();
+    Object.assign(sandbox, {
+      window: mock.win, document: mock.doc,
+      DataTransfer: mock.MockDataTransfer, ClipboardEvent: mock.MockClipboardEvent,
+      cloneInto: value => value,
+      exportFunction: fn => fn,
+      Date: { now: () => now },
+      setTimeout(fn) { timers.add(fn); return fn; },
+      clearTimeout(fn) { timers.delete(fn); },
+    });
+    return {
+      ...mock,
+      start: () => sandbox.insertTextIntoDoc("🧣 First\nSecond"),
+      tick(ms = 250) {
+        now += ms;
+        for (const fn of [...timers]) {
+          timers.delete(fn);
+          fn();
+        }
+      },
+      checkStopped() {
+        expect(timers.size).toBe(0);
+        expect(mock.win.listenerCount("pagehide")).toBe(0);
+      },
+    };
+  }
+
+  test(browser + " releases the selection timer when the source frame is gone", async () => {
+    const env = createEnv({ executeScript: async () => { throw Error("frame gone"); } });
+    await env.sandbox.saveSelection({ selectionText: "Fallback" }, { id: 1 });
+    const [tab] = env.createdTabs;
+    expect(tab.url).toEndWith("?title=Fallback");
+    env.events.onRemoved.emit(tab.id);
+    expect(env.timers.activeCount).toBe(0);
+  });
+
+  test(browser + " handles an editor URL arriving after load completion exactly once", async () => {
+    const env = createEnv();
+    await env.sandbox.saveSelection({ selectionText: "Late URL" });
+    const [tab] = env.createdTabs;
+    tab.status = "complete";
+    env.events.onUpdated.emit(tab.id, { status: "complete" }, tab);
+    expect(env.executeScriptCalls).toHaveLength(0);
+    tab.url = "https://docs.google.com/document/d/test/edit";
+    env.events.onUpdated.emit(tab.id, { url: tab.url }, tab);
+    env.events.onUpdated.emit(tab.id, { status: "complete" }, tab);
+    await Promise.resolve();
+    expect(env.executeScriptCalls).toHaveLength(1);
+    expect(env.timers.activeCount).toBe(0);
+    expect(env.pendingCount()).toBe(0);
+  });
+
+  test(browser + " skips a complete blank iframe and retries a paste ignored during startup", () => {
+    const doc = editor();
+    doc.mountIframe({ hasEditable: false });
+    doc.start();
+    expect(doc.dispatchedEvents).toHaveLength(0);
+    doc.mountIframe({ paste: () => true });
+    doc.tick();
+    expect(doc.dispatchedEvents).toHaveLength(1);
+    const bodies = [];
+    doc.mountIframe({ paste(event) {
+      bodies.push(event.clipboardData.getData("text/plain"));
+      return true; // A handler can read the text without calling preventDefault.
+    } });
+    doc.tick();
+    doc.tick();
+    expect(bodies).toEqual(["🧣 First\nSecond"]);
+    doc.checkStopped();
+  });
+
+  test(browser + " delivers text immediately to a ready editor exactly once", () => {
+    const doc = editor();
+    doc.mountIframe();
+    doc.start();
+    doc.checkStopped();
+    expect(doc.dispatchedEvents).toHaveLength(1);
+    expect(doc.dispatchedEvents[0].ev.clipboardData.getData("text/plain")).toBe("🧣 First\nSecond");
+  });
+
+  test(browser + " recovers if the editor is replaced during focus", () => {
+    const doc = editor();
+    doc.mountIframe();
+    const frame = doc.doc.querySelector("iframe.docs-texteventtarget-iframe");
+    frame.contentDocument.querySelector("[contenteditable]").focus = () => { throw Error("detached"); };
+    doc.start();
+    doc.mountIframe();
+    doc.tick();
+    expect(doc.dispatchedEvents).toHaveLength(1);
+    doc.checkStopped();
+  });
+
+  test(browser + " stops ignored pastes on timeout or pagehide", () => {
+    for (const hide of [false, true]) {
+      const doc = editor();
+      doc.mountIframe({ paste: () => true });
+      doc.start();
+      if (hide) doc.win.dispatchWindowEvent("pagehide");
+      doc.tick(hide ? 250 : 30001);
+      expect(doc.dispatchedEvents).toHaveLength(1);
+      doc.checkStopped();
+    }
+  });
+
   test(`${browser} saves a leading emoji via the toolbar or shortcut without a context menu`, async () => {
     const title = '🧣 "A news\u00adletter title"';
     const chromium = browser === "Chromium";
