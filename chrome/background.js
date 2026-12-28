@@ -1,5 +1,7 @@
 const MENU_ID = "save-to-google-docs";
 const SELECTION_TIMEOUT_MS = 400;
+// The toolbar and shortcut have no menu text to fall back to.
+const SELECTION_WAIT_MS = 10 * 1000;
 const PENDING_TTL_MS = 2 * 60 * 1000;
 const STORAGE_KEY_PREFIX = "pendingDoc:";
 const MAX_TITLE_CHARS = 250;
@@ -30,6 +32,7 @@ const inFlightTabs = new Set();
 // Tracks whether chrome.storage.session may hold entries from before a SW restart.
 let sessionMightHaveOtherKeys = true;
 let knownEmptySession = false;
+let sweptSession = false;
 
 function ensureContextMenu() {
   // Static content scripts only run on navigation. Cover open tabs on update.
@@ -81,6 +84,21 @@ function removeSessionEntry(tabId) {
   }
 }
 
+// Expiry timers die with the service worker, so a later save removes leftovers.
+async function sweepExpiredSessionEntries() {
+  sweptSession = true;
+  try {
+    const stored = await chrome.storage.session.get(null);
+    const now = Date.now();
+    const expired = Object.keys(stored).filter(
+      (key) => key.startsWith(STORAGE_KEY_PREFIX) && stored[key].expiresAt < now
+    );
+    if (expired.length) await chrome.storage.session.remove(expired);
+  } catch (_) {
+    // Ignore storage cleanup errors.
+  }
+}
+
 function updateEmptySessionFlag() {
   if (pendingTabs.size === 0 && !sessionMightHaveOtherKeys) {
     knownEmptySession = true;
@@ -115,6 +133,7 @@ function savePending(tabId, text) {
   knownEmptySession = false;
 
   if (hasSessionStorage()) {
+    if (!sweptSession && sessionMightHaveOtherKeys) sweepExpiredSessionEntries();
     try {
       chrome.storage.session
         .set({ [storageKey(tabId)]: { text, expiresAt } })
@@ -316,7 +335,7 @@ async function readExactSelection(info, tab) {
         injectImmediately: true,
         func: getSelectedText,
       }),
-      SELECTION_TIMEOUT_MS
+      fallback ? SELECTION_TIMEOUT_MS : SELECTION_WAIT_MS
     );
     const hit = results && results[0] && results[0].result;
     if (typeof hit === "string" && /\S/.test(hit)) {
@@ -333,8 +352,9 @@ async function handleDocTabReady(tabId) {
   if (!pendingTabs.has(tabId) && knownEmptySession) return;
 
   inFlightTabs.add(tabId);
+  let text;
   try {
-    const text = await consumePending(tabId);
+    text = await consumePending(tabId);
     if (text === null) return;
 
     await chrome.scripting.executeScript({
@@ -345,7 +365,8 @@ async function handleDocTabReady(tabId) {
       args: [text],
     });
   } catch (_) {
-    // Tab may have been closed or navigated away before injection completed.
+    // The editor may have navigated. Retry on its next load unless the tab closed.
+    if (text && inFlightTabs.has(tabId)) savePending(tabId, text);
   } finally {
     inFlightTabs.delete(tabId);
   }

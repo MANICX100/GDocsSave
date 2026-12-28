@@ -111,7 +111,7 @@ function createChromeEnv(overrides = {}) {
         },
         async remove(key) {
           storageRemoveCalls++;
-          sessionStore.delete(key);
+          for (const k of [key].flat()) sessionStore.delete(k);
         },
       },
     },
@@ -541,6 +541,22 @@ describe("Chrome MV3 extension", () => {
     expect(env2.executeScriptCalls[0].args).toEqual(["Persisted across SW restart"]);
     expect(sharedSession.size).toBe(0);
     expect(env2.timers.activeCount).toBe(0);
+  });
+
+  test("sweeps expired text left in session storage by a stopped worker", async () => {
+    const sessionStore = new Map([
+      ["pendingDoc:1", { text: "old", expiresAt: Date.now() - 1 }],
+      ["pendingDoc:2", { text: "live", expiresAt: Date.now() + 60_000 }],
+      ["other", { expiresAt: 0 }],
+    ]);
+    const env = createChromeEnv({ sessionStore });
+    env.sandbox.savePending(3, "new");
+    await Bun.sleep(5);
+    expect([...sessionStore.keys()].sort()).toEqual(["other", "pendingDoc:2", "pendingDoc:3"]);
+    const { get } = env.storageStats;
+    env.sandbox.savePending(4, "next");
+    expect(env.storageStats.get).toBe(get);
+    env.timers.clearAll();
   });
 
   test("has zero listener, timer, or memory leaks when tabs are closed before loading", async () => {
@@ -978,6 +994,48 @@ for (const [browser, createEnv] of [
     expect(env.timers.activeCount).toBe(0);
   });
 
+  test(`${browser} toolbar waits for a busy page instead of dropping the save`, async () => {
+    const env = createEnv({
+      executeScript: async () => {
+        await Bun.sleep(600);
+        return browser === "Chromium" ? [{ result: "Slow page" }] : ["Slow page"];
+      },
+    });
+    const api = env.chrome || env.browser;
+    await Promise.all((api.action || api.browserAction).onClicked.emit({ id: 7 }));
+    expect(env.createdTabs).toHaveLength(1);
+    env.timers.clearAll();
+  });
+
+  test(`${browser} retries the contents if the editor navigates during injection`, async () => {
+    for (const closed of [false, true]) {
+      let failures = 1;
+      const env = createEnv({
+        executeScript: async () => {
+          await Promise.resolve();
+          if (failures-- > 0) throw new Error("Frame was removed");
+          return [];
+        },
+      });
+      env.sandbox.savePending(5, "Contents");
+      const load = () => env.events.onUpdated.emit(5, { status: "complete" }, {
+        id: 5, status: "complete", url: "https://docs.google.com/document/d/a/edit",
+      });
+      load();
+      if (closed) env.events.onRemoved.emit(5);
+      await Bun.sleep(5);
+      expect(env.pendingCount()).toBe(closed ? 0 : 1);
+      if (!closed) {
+        load();
+        await Bun.sleep(5);
+        expect(env.executeScriptCalls).toHaveLength(2);
+        expect(JSON.stringify(env.executeScriptCalls[1])).toContain("Contents");
+      }
+      expect(env.pendingCount()).toBe(0);
+      expect(env.timers.activeCount).toBe(0);
+    }
+  });
+
   test(`${browser} does not read selected passwords`, () => {
     const env = createEnv();
     const activeElement = {
@@ -1047,26 +1105,28 @@ describe("BazQux native selection menu", () => {
     expect(env.menuItems.size).toBe(1);
   });
 
-  function mount(text, editable = false) {
+  // Models the hidden strut that BazQux puts before the text of a title link.
+  function mount(text, { editable = false, previous = null } = {}) {
     const [script] = manifest.content_scripts;
     expect(script.matches).toEqual(["https://bazqux.com/*"]);
     const listeners = new Set();
     const timers = [];
-    const link = {
+    const attributes = new Map(previous === null ? [] : [["contenteditable", previous]]);
+    const target = {
       isContentEditable: editable,
-      hasAttribute: () => false,
-      removeAttribute(name) {
-        if (name === "contenteditable") this.contentEditable = "inherit";
-      },
+      closest: () => null,
+      getAttribute: name => attributes.get(name) ?? null,
+      setAttribute: (name, value) => attributes.set(name, value),
+      removeAttribute: name => attributes.delete(name),
     };
-    const target = { closest: () => link };
     const selection = {
       isCollapsed: !text,
       rangeCount: 1,
       getRangeAt: () => ({
-        startContainer: { nodeType: 3, data: "prefix" + text },
-        startOffset: 6,
-        intersectsNode: node => node === link,
+        startContainer: { nodeType: 3, data: "_" },
+        startOffset: 0,
+        intersectsNode: () => true,
+        toString: () => "_" + text,
       }),
     };
     const sandbox = vm.createContext({
@@ -1085,20 +1145,24 @@ describe("BazQux native selection menu", () => {
     vm.runInContext(source, sandbox);
     expect(listeners.size).toBe(1);
     for (const fn of listeners) fn({ target });
-    return { link, timers };
+    return { attributes, timers };
   }
 
-  test("bypasses highlight generation only while opening the menu", () => {
-    const { link, timers } = mount("🧣 A news\u00adletter");
-    expect(link.contentEditable).toBe("plaintext-only");
-    expect(timers).toHaveLength(1);
-    timers.shift()();
-    expect(link.contentEditable).toBe("inherit");
-  });
+  for (const text of ['💝 "Every day is a gift."', "🇬🇧 News", "𝒜 title", "𠀀 title"]) {
+    test(`bypasses highlight generation only while opening the menu: ${text}`, () => {
+      for (const previous of [null, "false"]) {
+        const { attributes, timers } = mount(text, { previous });
+        expect(attributes.get("contenteditable")).toBe("plaintext-only");
+        expect(timers).toHaveLength(1);
+        timers.shift()();
+        expect(attributes.get("contenteditable") ?? null).toBe(previous);
+      }
+    });
+  }
 
   test("leaves normal menus, collapsed selections and editors alone", () => {
     expect(mount("An ordinary title").timers).toHaveLength(0);
     expect(mount("").timers).toHaveLength(0);
-    expect(mount("🧣 Title", true).timers).toHaveLength(0);
+    expect(mount("🧣 Title", { editable: true }).timers).toHaveLength(0);
   });
 });

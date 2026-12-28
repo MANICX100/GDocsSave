@@ -22,15 +22,16 @@ its title and contents. You can also use the right-click menu.
 
 **Vivaldi and BazQux Reader** — In the Chromium extension, allow access
 to `https://bazqux.com` to protect the reader when opening the right-click
-menu on a link selection that starts with an emoji. Without access, use
-the toolbar or shortcut for these selections.
+menu on a selection that contains an emoji, flag or other character outside
+the Basic Multilingual Plane. Without access, use the toolbar or shortcut
+for these selections.
 
-Chromium can freeze while preparing “Copy link to highlight” before you
-choose a command. On affected selections the extension briefly marks the
-link as editable while the browser builds its native menu, then restores it.
-You may see editing commands in place of link options. The full selection,
-including the emoji, stays intact. The menu handler runs locally and sends
-no text to Google until you choose Save.
+Chromium can freeze the page at 100% CPU while preparing “Copy link to
+highlight” before you choose a command. On affected selections the extension
+briefly marks the clicked element as editable while the browser builds its
+native menu, then restores it. You may see editing commands in place of link
+options. The full selection, including the emoji, stays intact. The menu
+handler runs locally and sends no text to Google until you choose Save.
 
 ## How it works
 
@@ -42,13 +43,15 @@ parameter for the body. So the extension:
    The context menu also works in embedded frames. It uses the browser’s
    selection text on BazQux, where line breaks may become spaces. Elsewhere
    it reads the clicked frame and falls back to menu text after 400 ms.
+   The toolbar and shortcut wait up to 10 seconds for a busy page.
 2. Opens a new tab at `docs.google.com/document/create?title=<selection>`
    (the same thing `docs.new` points at).
 3. Waits for the editor's input area to become editable and sends a paste
    event with the full selection. If the editor ignores the event during
    startup, the extension retries for up to 30 seconds. It stops when a
    handler reads the clipboard data or cancels the event, or when you
-   leave the page. Your system clipboard stays unchanged.
+   leave the page. If the tab navigates before the script can run, the
+   extension tries again on the next editor load. Your system clipboard stays unchanged.
 
 You must be signed in to a Google account for the doc to be created.
 The extension cannot confirm that Google saved the text. If the body

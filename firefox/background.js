@@ -1,5 +1,7 @@
 const MENU_ID = "save-to-google-docs";
 const SELECTION_TIMEOUT_MS = 400;
+// The toolbar and shortcut have no menu text to fall back to.
+const SELECTION_WAIT_MS = 10 * 1000;
 const PENDING_TTL_MS = 2 * 60 * 1000;
 const MAX_TITLE_CHARS = 250;
 const MAX_TITLE_SCAN_CHARS = 2048;
@@ -24,6 +26,8 @@ const NON_SCRIPTABLE_PREFIXES = [
 
 // Map<tabId, { text: string, expiresAt: number, timerId: number }>
 const pendingTabs = new Map();
+// Tabs being injected; closing one stops its text from being kept for a retry.
+const inFlightTabs = new Set();
 
 function ensureContextMenu() {
   browser.contextMenus
@@ -243,7 +247,7 @@ async function readExactSelection(info, tab) {
   try {
     const results = await withTimeout(
       browser.tabs.executeScript(tab.id, opts),
-      SELECTION_TIMEOUT_MS
+      fallback ? SELECTION_TIMEOUT_MS : SELECTION_WAIT_MS
     );
     const hit = results && results[0];
     if (typeof hit === "string" && /\S/.test(hit)) {
@@ -255,18 +259,23 @@ async function readExactSelection(info, tab) {
   return fallback;
 }
 
-function handleDocTabReady(tabId) {
+async function handleDocTabReady(tabId) {
+  if (inFlightTabs.has(tabId)) return;
   const text = consumePending(tabId);
   if (text === null) return;
 
-  browser.tabs
-    .executeScript(tabId, {
+  inFlightTabs.add(tabId);
+  try {
+    await browser.tabs.executeScript(tabId, {
       code: `(${INSERT_FN_SRC})(${JSON.stringify(text)});`,
       runAt: "document_start",
-    })
-    .catch(() => {
-      // Tab may have been closed or navigated away before injection completed.
     });
+  } catch (_) {
+    // The editor may have navigated. Retry on its next load unless the tab closed.
+    if (inFlightTabs.has(tabId)) savePending(tabId, text);
+  } finally {
+    inFlightTabs.delete(tabId);
+  }
 }
 
 // Single top-level listeners prevent per-click listener leaks.
@@ -279,6 +288,7 @@ browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 });
 
 browser.tabs.onRemoved.addListener((tabId) => {
+  inFlightTabs.delete(tabId);
   clearPending(tabId);
 });
 
